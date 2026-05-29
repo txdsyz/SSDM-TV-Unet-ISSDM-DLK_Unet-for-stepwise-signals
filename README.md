@@ -1,3 +1,11 @@
+#Acknowledgement
+Parts of this code are adapted from yet-another-pytorch-tutorial-v2 (MIT License).
+
+The core architecture of this project and its three key supporting files (“module.py”, “util.py”, “diffusion.py”) are derived from or modified based on the following open-source projects:
+Choi, S. yet-another-pytorch-tutorial-v2，GitHub: https://github.com/sjchoi86/yet-another-pytorch-tutorial-v2  
+
+
+
 Important: Dependency Files
 
 Please note that there are two different dependency files depending on the model you use:
