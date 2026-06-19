@@ -1,120 +1,358 @@
-Here is the
-cleaned - up, fully
-refactored
-version
-of
-your
-script.
-
-I
-have
-removed
-the
-"AI-like"
-broad
-`
-try...except` blocks and debug print statements to make the code cleaner and more robust.All hardcoded paths have been abstracted into placeholder variables for you to modify, every comment and print string has been translated to English, and all terminology regarding "change point" has been updated to "transition point".
-
-```python
 import os
 import numpy as np
 import pandas as pd
 import torch
-import torch.nn as nn
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, DataLoader
+import torch.nn.functional as F
+import matplotlib.pyplot as plt
+from collections import Counter
 from collections import defaultdict
-
+import torch.nn as nn
+from torch.optim.lr_scheduler import CosineAnnealingLR
 from diffusion import DiffusionUNetLegacy
+import random
 
-# --- Path Configuration (Modify according to your needs) ---
-MODEL_PATH = r"/path/to/your/trained_model.pth"
-TEST_DATA_ROOT = r"/path/to/your/test_data_directory"
-OUTPUT_DIR = r"/path/to/your/output_directory"
-TEST_IDS = list(range(1, 1000))
-# -----------------------------------------------------------
+def set_seed(seed=42):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
 
+set_seed(42)
 device = 'cuda' if torch.cuda.is_available() else 'cpu'
 print(f"Using device: {device}")
 
-
-# ==============================================================================
-# 1. Dataset Initialization
-# ==============================================================================
+# Dataset
 class SingleMoleculeTraceDataset(Dataset):
-    def __init__(self, root_dir, selected_ids=None):
+    def __init__(self, root_dir, selected_ids=None, transform=None):
         self.samples = []
         if selected_ids is None:
-            selected_ids = list(range(1, 1001))
-
-        all_subfolders = [f for f in os.listdir(root_dir) if
-                          os.path.isdir(os.path.join(root_dir, f)) and f != '__pycache__']
-        print(f"Found {len(all_subfolders)} valid subfolders.")
-
-        for subfolder in sorted(os.listdir(root_dir)):
+            selected_ids = list(range(1, 101))
+            
+        for subfolder in os.listdir(root_dir):
             if subfolder == '__pycache__':
                 continue
-
             subfolder_path = os.path.join(root_dir, subfolder)
             if not os.path.isdir(subfolder_path):
                 continue
-
-            # Process files starting with 'clean_' and ending with '.txt'
-            clean_files = [
-                f for f in sorted(os.listdir(subfolder_path))
-                if f.startswith('clean_') and f.endswith('.txt')
+                
+            noise_free_files = [
+                os.path.join(subfolder_path, f)
+                for f in os.listdir(subfolder_path)
+                if f.startswith('clean_sample_') and f.endswith('.csv')
             ]
-
-            for f in clean_files:
-                file_num_str = f.split('_')[-1].split('.')[0]
-
-                if not file_num_str.isdigit():
+            
+            for noise_free_path in noise_free_files:
+                try:
+                    file_num = int(os.path.basename(noise_free_path).split('_')[-1].split('.')[0])
+                except ValueError:
                     continue
-
-                file_num = int(file_num_str)
-
-                if file_num not in selected_ids:
-                    continue
-
-                clean_path = os.path.join(subfolder_path, f)
-                noisy_path = os.path.join(subfolder_path, f'noisy_{file_num:02d}.txt')
-
-                if not os.path.exists(noisy_path):
-                    continue
-
-                # Read txt files separated by whitespace
-                clean_data = pd.read_csv(clean_path, sep='\\s+', header=None)
-                noisy_data = pd.read_csv(noisy_path, sep='\\s+', header=None)
-
-                # Flatten to 1D array
-                clean_value = clean_data.values.flatten()
-                noisy_value = noisy_data.values.flatten()
-
-                # Convert to Tensor
-                clean_trace = torch.tensor(clean_value, dtype=torch.float32)
-                noisy_trace = torch.tensor(noisy_value, dtype=torch.float32)
-
-                self.samples.append((clean_trace, noisy_trace, subfolder, file_num))
-
-        print(f"Loaded {len(self.samples)} samples.")
+                    
+                if file_num in selected_ids:
+                    noisy_path = os.path.join(subfolder_path, f'noisy_clean_sample_{file_num}.csv')
+                    if os.path.exists(noisy_path):
+                        noise_free_df = pd.read_csv(noise_free_path, header=None)
+                        noisy_df = pd.read_csv(noisy_path, header=None)
+                        noise_free_trace = torch.tensor(noise_free_df.iloc[:, 0].values, dtype=torch.float32)
+                        noisy_trace = torch.tensor(noisy_df.iloc[:, 0].values, dtype=torch.float32)
+                        self.samples.append((noise_free_trace, noisy_trace, noisy_path))
 
     def __len__(self):
         return len(self.samples)
 
     def __getitem__(self, idx):
-        clean, noisy, subfolder, file_num = self.samples[idx]
-        # Add channel dimension, changing shape to [1, L]
-        return noisy.unsqueeze(0), clean.unsqueeze(0), subfolder, file_num
+        noise_free, noisy, path = self.samples[idx]
+        noise_free = noise_free.unsqueeze(0)  # [1, L]
+        noisy = noisy.unsqueeze(0)
+        return noisy, noise_free, path
 
 
-# ==============================================================================
-# Model Loading
-# ==============================================================================
+# Loss function (SmoothL1 + Total Variation) - TV-UNet
+def compute_loss(pred_noise_free, gt_noise_free, tv_weight=1.0):
+    smooth_l1 = F.smooth_l1_loss(pred_noise_free, gt_noise_free)
+    tv = torch.mean(torch.abs(pred_noise_free[:, :, 1:] - pred_noise_free[:, :, :-1]))
+    return smooth_l1 + tv_weight * tv
+
+
+# Inference (Single-step direct prediction of noise-free signal)
+def denoise(model, noisy_tensor, device):
+    model.eval()
+    with torch.no_grad():
+        t = torch.zeros(noisy_tensor.shape[0], dtype=torch.long, device=device)
+        pred_noise_free, _ = model(noisy_tensor.to(device), t)
+        return pred_noise_free.cpu()
+
+
+# Transition point detection
+def get_threshold_from_path(file_path):
+    folder_name = os.path.basename(os.path.dirname(file_path))
+    if '2-state' in folder_name.lower():
+        return 0.5
+    elif '3-state' in folder_name.lower():
+        return [0.25, 0.75]
+    elif '4-state' in folder_name.lower():
+        return [0.165, 0.5, 0.83]
+    else:
+        return 0.5
+
+
+def detect_transition_points_with_state(signal, threshold, min_state_len=10):
+    transition_points = []
+    transition_states = []
+    
+    if not isinstance(threshold, list):
+        def get_state(val):
+            if isinstance(val, (np.ndarray, torch.Tensor)):
+                return 1 if (val > threshold).any() else 0
+            else:
+                return 1 if val > threshold else 0
+    else:
+        def get_state(val):
+            state = 0
+            for t in threshold:
+                if isinstance(val, (np.ndarray, torch.Tensor)):
+                    if (val > t).any():
+                        state += 1
+                else:
+                    if val > t:
+                        state += 1
+            return state
+            
+    states = [get_state(val) for val in signal]
+    prev_state = states[0]
+    segment_start = 0
+    
+    for i in range(1, len(states)):
+        if states[i] != prev_state:
+            segment_len = i - segment_start
+            if segment_len >= min_state_len:
+                transition_points.append(i)
+                transition_states.append(states[i])
+                segment_start = i
+                prev_state = states[i]
+                
+    return np.array(transition_points), np.array(transition_states)
+
+
+def improved_transition_point_match(gt_points, pred_points, window_size=2):
+    matches = []
+    used_pred = set()
+    
+    for i, gt_pos in enumerate(gt_points):
+        best_match = None
+        min_distance = float('inf')
+        for j, pred_pos in enumerate(pred_points):
+            if j in used_pred:
+                continue
+            distance = abs(pred_pos - gt_pos)
+            if distance <= window_size and distance < min_distance:
+                min_distance = distance
+                best_match = j
+                
+        if best_match is not None:
+            matches.append((i, best_match))
+            used_pred.add(best_match)
+            
+    return {
+        'matches': [(gt_points[i], pred_points[j]) for i, j in matches],
+        'unmatched_gt': [gt_points[i] for i in range(len(gt_points)) if i not in [m[0] for m in matches]],
+        'unmatched_pred': [pred_points[j] for j in range(len(pred_points)) if j not in used_pred]
+    }
+
+
+class TransitionPointEvaluator:
+    def __init__(self, tolerance=2):
+        self.tolerance = tolerance
+        self.all_results = []
+
+    def evaluate_transition_points(self, gt_points, pred_points, signal_gt, signal_pred):
+        match_result = improved_transition_point_match(gt_points, pred_points, self.tolerance)
+        matches = match_result['matches']
+        unmatched_gt = match_result['unmatched_gt']
+        unmatched_pred = match_result['unmatched_pred']
+        
+        tp = len(matches)
+        fp = len(unmatched_pred)
+        fn = len(unmatched_gt)
+        
+        precision = tp / (tp + fp) if (tp + fp) > 0 else 0
+        recall = tp / (tp + fn) if (tp + fn) > 0 else 0
+        f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0
+        
+        if matches:
+            time_errors = [abs(gt_pos - pred_pos) for gt_pos, pred_pos in matches]
+            avg_time_error = np.mean(time_errors)
+            value_errors = [abs(signal_gt[gt_pos] - signal_pred[pred_pos]) for gt_pos, pred_pos in matches]
+            avg_value_error = np.mean(value_errors)
+        else:
+            avg_time_error = float('inf') if len(pred_points) > 0 else 0
+            avg_value_error = float('inf') if len(pred_points) > 0 else 0
+            
+        return {
+            'precision': precision, 'recall': recall, 'f1': f1,
+            'tp': tp, 'fp': fp, 'fn': fn,
+            'avg_time_error': avg_time_error, 'avg_value_error': avg_value_error,
+            'matches': matches, 'unmatched_gt': unmatched_gt, 'unmatched_pred': unmatched_pred
+        }
+
+    def add_sample_result(self, gt_transition_points, denoised_transition_points, gt_signal, denoised_signal):
+        result = self.evaluate_transition_points(gt_transition_points, denoised_transition_points, gt_signal, denoised_signal)
+        self.all_results.append(result)
+        return result
+
+    def summarize_results(self):
+        if not self.all_results:
+            return None
+            
+        precision_list = [res['precision'] for res in self.all_results]
+        recall_list = [res['recall'] for res in self.all_results]
+        f1_list = [res['f1'] for res in self.all_results]
+        time_error_list = [res['avg_time_error'] for res in self.all_results if res['avg_time_error'] != float('inf')]
+        value_error_list = [res['avg_value_error'] for res in self.all_results if res['avg_value_error'] != float('inf')]
+        
+        return {
+            'num_samples': len(self.all_results),
+            'performance': {
+                'avg_precision': np.mean(precision_list),
+                'avg_recall': np.mean(recall_list),
+                'avg_f1': np.mean(f1_list),
+                'avg_time_error': np.mean(time_error_list) if time_error_list else float('inf'),
+                'std_time_error': np.std(time_error_list) if time_error_list else 0,
+                'avg_value_error': np.mean(value_error_list) if value_error_list else float('inf'),
+                'std_value_error': np.std(value_error_list) if value_error_list else 0,
+            }
+        }
+
+
+# Evaluation (Returns metrics for each folder)
+def evaluate_model(model, test_dataset, device):
+    mse_list = []
+    score_total_list = []
+    evaluator = TransitionPointEvaluator(tolerance=2)
+    folder_results = defaultdict(list)
+    folder_mse = defaultdict(list)
+
+    for sample_idx in range(len(test_dataset)):
+        sample = test_dataset[sample_idx]
+        if len(sample) == 3:
+            noisy_tensor, noise_free_tensor, path = sample
+        else:
+            noisy_tensor, noise_free_tensor = sample
+            path = None
+
+        if noisy_tensor.dim() == 1:
+            noisy_tensor_input = noisy_tensor.unsqueeze(0).unsqueeze(0).to(device)
+            noise_free_tensor_input = noise_free_tensor.unsqueeze(0).unsqueeze(0).to(device)
+        elif noisy_tensor.dim() == 2:
+            noisy_tensor_input = noisy_tensor.unsqueeze(0).to(device)
+            noise_free_tensor_input = noise_free_tensor.unsqueeze(0).to(device)
+        else:
+            noisy_tensor_input = noisy_tensor.to(device)
+            noise_free_tensor_input = noise_free_tensor.to(device)
+
+        try:
+            denoised = denoise(model, noisy_tensor_input, device)
+        except RuntimeError:
+            continue
+
+        gt_signal = noise_free_tensor_input.squeeze().cpu().numpy()
+        denoised_signal = denoised.squeeze().cpu().numpy()
+
+        threshold = get_threshold_from_path(path) if path else 0.5
+        gt_transition_points, _ = detect_transition_points_with_state(gt_signal, threshold, min_state_len=10)
+        denoised_transition_points, _ = detect_transition_points_with_state(denoised_signal, threshold, min_state_len=10)
+
+        mse = np.mean((denoised_signal - gt_signal) ** 2)
+        mse_list.append(mse)
+
+        result = evaluator.add_sample_result(gt_transition_points, denoised_transition_points, gt_signal, denoised_signal)
+        if path:
+            folder_name = os.path.basename(os.path.dirname(path))
+            folder_results[folder_name].append(result)
+            folder_mse[folder_name].append(mse)
+
+    summary = evaluator.summarize_results()
+
+    # Calculate average metrics per folder
+    folder_rows = []
+    for folder, results in folder_results.items():
+        if not results:
+            continue
+        precision = np.mean([r['precision'] for r in results])
+        recall    = np.mean([r['recall'] for r in results])
+        f1        = np.mean([r['f1'] for r in results])
+        f1_std    = np.std([r['f1'] for r in results])
+        valid_te  = [r['avg_time_error'] for r in results if r['avg_time_error'] != float('inf')]
+        time_err  = np.mean(valid_te) if valid_te else float('inf')
+        mse_avg   = np.mean(folder_mse[folder]) if folder_mse[folder] else float('inf')
+        mse_std   = np.std(folder_mse[folder]) if folder_mse[folder] else 0.0
+        score_total = np.log(max(f1 / mse_avg, 1e-8))
+        
+        folder_rows.append({
+            'folder': folder,
+            'n_samples': len(results),
+            'precision': precision,
+            'recall': recall,
+            'f1': f1,
+            'f1_std': f1_std,
+            'mse': mse_avg,
+            'mse_std': mse_std,
+            'avg_time_error': time_err,
+            'score': score_total,
+        })
+
+    for mse in mse_list:
+        f1 = summary['performance']['avg_f1'] if summary else 0
+        ratio = f1 / mse
+        score_total_list.append(np.log(max(ratio, 1e-8)))
+
+    return np.mean(mse_list), np.mean(score_total_list), summary, mse_list, folder_rows
+
+
+def save_folder_metrics(folder_rows, output_dir, tag="TVUNet_192"):
+    os.makedirs(output_dir, exist_ok=True)
+    df = pd.DataFrame(folder_rows).sort_values('folder').reset_index(drop=True)
+    out_csv = os.path.join(output_dir, f"{tag}_folder_metrics.csv")
+    df.to_csv(out_csv, index=False, float_format='%.6f')
+    return df
+
+
+# Load model for evaluation
 def load_trained_model(model_path, device):
     checkpoint = torch.load(model_path, map_location=device, weights_only=False)
-    cfg = checkpoint['config']
+    config = checkpoint['config']
     model = DiffusionUNetLegacy(
         name='unet', dims=1, n_in_channels=1,
-        n_base_channels=cfg['n_base_channels'],
+        n_base_channels=config['n_base_channels'],
+        n_emb_dim=256, n_enc_blocks=4, n_dec_blocks=4,
+        n_groups=16, n_heads=4, actv=nn.SiLU(),
+        kernel_size=3, padding=1,
+        use_attention=True, skip_connection=True,
+        chnnel_multiples=(1, 2, 4, 8),
+        updown_rates=(1, 2, 2, 2),
+        use_scale_shift_norm=True,
+        device=device,
+    ).to(device)
+    model.load_state_dict(checkpoint['model_state_dict'])
+    return model, config
+
+
+# Training, Evaluation, and Saving
+def run_final_training_and_testing(best_config):
+    train_data_root = "path"  # Change this to your desired path
+    test_data_root  = "path"  # Change this to your desired path
+    full_train_ids = list(range(1, 1000))
+    test_ids = list(range(1, 1000))
+
+    train_dataset = SingleMoleculeTraceDataset(train_data_root, selected_ids=full_train_ids)
+    test_dataset  = SingleMoleculeTraceDataset(test_data_root,  selected_ids=test_ids)
+
+    model = DiffusionUNetLegacy(
+        name='unet', dims=1, n_in_channels=1,
+        n_base_channels=best_config['n_base_channels'],
         n_emb_dim=256, n_enc_blocks=4, n_dec_blocks=4,
         n_groups=16, n_heads=4, actv=nn.SiLU(),
         kernel_size=3, padding=1,
@@ -125,221 +363,97 @@ def load_trained_model(model_path, device):
         device=device,
     ).to(device)
 
-    model.load_state_dict(checkpoint['model_state_dict'])
-    model.eval()
-    return model, cfg
+    optimizer = torch.optim.AdamW(
+        params=model.parameters(),
+        lr=best_config['lr'],
+        weight_decay=1e-4,
+        betas=(0.9, 0.999),
+        eps=1e-8
+    )
+    batch_size = best_config['batch_size']
+    num_epochs = best_config['epochs']
+    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
+    scheduler = CosineAnnealingLR(optimizer, T_max=num_epochs, eta_min=1e-6)
 
-
-# ==============================================================================
-# Inference (Direct one-step clean signal prediction via UNet)
-# ==============================================================================
-@torch.no_grad()
-def denoise(model, noisy_tensor, device):
-    t = torch.zeros(noisy_tensor.shape[0], dtype=torch.long, device=device)
-    pred_clean, _ = model(noisy_tensor.to(device), t)
-    return pred_clean.cpu()
-
-
-# ==============================================================================
-# 2. Transition Point Detection (Moving average window algorithm)
-# ==============================================================================
-def get_threshold(folder_name):
-    # Fixed fluctuation threshold at 20%
-    return 0.2
-
-
-def detect_transition_points(signal, threshold, min_state_len=10):
-    if isinstance(signal, torch.Tensor):
-        signal = signal.cpu().numpy().flatten()
-    elif isinstance(signal, np.ndarray):
-        signal = signal.flatten()
-
-    # Calculate full range
-    sig_range = np.max(signal) - np.min(signal)
-    if sig_range == 0:
-        return np.array([])
-
-    # Absolute threshold
-    abs_threshold = sig_range * threshold
-
-    side_window = 5  # Compare 5 points before and after
-    diffs = []
-
-    for i in range(side_window, len(signal) - side_window):
-        mean_before = np.mean(signal[i - side_window: i])
-        mean_after = np.mean(signal[i: i + side_window])
-        diffs.append(abs(mean_after - mean_before))
-
-    diffs = np.array(diffs)
-
-    # Find all initial candidate points
-    raw_tps = []
-    for i in range(1, len(diffs) - 1):
-        if diffs[i] > abs_threshold and diffs[i] == np.max(diffs[i - 1:i + 2]):
-            raw_tps.append(i + side_window)
-
-    # Filter by minimum interval
-    if len(raw_tps) <= 1:
-        return np.array(raw_tps)
-
-    filtered_tps = [raw_tps[0]]
-    for i in range(1, len(raw_tps)):
-        if raw_tps[i] - filtered_tps[-1] >= min_state_len:
-            filtered_tps.append(raw_tps[i])
-
-    # Return 1D coordinate array
-    return np.array(filtered_tps)
-
-
-def compute_tp_metrics(gt_tps, pred_tps, gt_sig, pred_sig, window=5):
-    used, matches = set(), []
-
-    for gt in gt_tps:
-        best_j, best_d = None, float('inf')
-        for j, pred in enumerate(pred_tps):
-            if j in used:
+    model.train()
+    
+    for epoch in range(num_epochs):
+        epoch_losses = []
+        for batch_idx, batch in enumerate(train_loader):
+            try:
+                noisy_batch, noise_free_batch, _ = batch
+                if noise_free_batch.dim() == 2:
+                    x_0_batch = noise_free_batch.unsqueeze(1).to(device)
+                elif noise_free_batch.dim() == 3:
+                    x_0_batch = noise_free_batch.to(device)
+                else:
+                    raise ValueError(f"Unexpected noise_free_batch dim: {noise_free_batch.shape}")
+                    
+                t = torch.zeros(x_0_batch.size(0), dtype=torch.long, device=device)
+                
+                if noisy_batch.dim() == 2:
+                    noisy_batch = noisy_batch.unsqueeze(1).to(device)
+                else:
+                    noisy_batch = noisy_batch.to(device)
+                    
+                pred_noise_free, _ = model(noisy_batch, t)
+                loss = compute_loss(pred_noise_free, x_0_batch)
+                
+                optimizer.zero_grad()
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=0.5)
+                optimizer.step()
+                epoch_losses.append(loss.item())
+            except Exception:
                 continue
-            d = abs(int(pred) - int(gt))
-            if d <= window and d < best_d:
-                best_d, best_j = d, j
+                
+        scheduler.step()
+        avg_epoch_loss = np.mean(epoch_losses) if epoch_losses else float('inf')
+        print(f"Epoch {epoch + 1}/{num_epochs}, Average Loss: {avg_epoch_loss:.6f}")
 
-        if best_j is not None:
-            matches.append((int(gt), int(pred_tps[best_j])))
-            used.add(best_j)
+    # Training set evaluation
+    train_mse, train_score_total, train_summary, train_mse_list, train_folder_rows = evaluate_model(model, train_dataset, device)
+    print("\nTraining completed.")
+    print(f"Final training MSE: {train_mse:.4f}")
+    
+    if train_summary:
+        print(f"F1: {train_summary['performance']['avg_f1']:.4f}")
+        print(f"Total Score: {train_score_total:.4f}")
 
-    tp = len(matches)
-    fp = len(pred_tps) - tp
-    fn = len(gt_tps) - tp
+    # Test set evaluation
+    test_mse, test_score_total, test_summary, test_mse_list, test_folder_rows = evaluate_model(model, test_dataset, device)
+    print(f"Final test MSE: {test_mse:.4f}")
+    
+    if test_summary:
+        print(f"F1: {test_summary['performance']['avg_f1']:.4f}")
+        print(f"Total Score: {test_score_total:.4f}")
 
-    precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
-    recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
-    f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0.0
+    # Save model
+    save_dir = "path"  # Change this to your desired path
+    os.makedirs(save_dir, exist_ok=True)
+    model_save_path = os.path.join(save_dir, "TVUNet_192.pth")
+    torch.save({'model_state_dict': model.state_dict(), 'config': best_config}, model_save_path)
+    print(f"Model saved to: {model_save_path}")
 
-    avg_time_error = float(np.mean([abs(g - p) for g, p in matches])) if matches else float('inf')
-    avg_value_error = float(
-        np.mean([abs(float(gt_sig[g]) - float(pred_sig[p])) for g, p in matches])) if matches else float('inf')
+    # Save folder metrics (Training and Test sets)
+    result_dir = "path"  # Change this to your desired path
+    save_folder_metrics(train_folder_rows, result_dir, tag="TVUNet_192_train")
+    save_folder_metrics(test_folder_rows,  result_dir, tag="TVUNet_192_test")
 
-    return dict(precision=precision, recall=recall, f1=f1,
-                tp=tp, fp=fp, fn=fn,
-                avg_time_error=avg_time_error,
-                avg_value_error=avg_value_error)
-
-
-# ==============================================================================
-# 3. Evaluation and Data Saving
-# ==============================================================================
-def evaluate(model, dataset, device, output_dir, tp_window=5):
-    records = []
-    print(f"Starting inference and saving data for {len(dataset)} samples...")
-
-    for idx in range(len(dataset)):
-        noisy_t, clean_t, folder, file_num = dataset[idx]
-
-        # noisy_t is [1, L]. Add batch dimension to [1, 1, L] for inference
-        denoised = denoise(model, noisy_t.unsqueeze(0), device).squeeze().numpy()
-
-        gt = clean_t.squeeze().numpy()
-        noisy_signal = noisy_t.squeeze().numpy()
-
-        thresh = get_threshold(folder)
-
-        gt_tps = detect_transition_points(gt, thresh)
-        pred_tps = detect_transition_points(denoised, thresh)
-
-        mse = float(np.mean((denoised - gt) ** 2))
-        metrics = compute_tp_metrics(gt_tps, pred_tps, gt, denoised, window=tp_window)
-        score = float(np.log(max(metrics['f1'] / mse, 1e-8))) if mse > 0 else 0.0
-
-        records.append(dict(
-            folder=folder,
-            file_num=file_num,
-            mse=mse,
-            precision=metrics['precision'],
-            recall=metrics['recall'],
-            f1=metrics['f1'],
-            tp=metrics['tp'],
-            fp=metrics['fp'],
-            fn=metrics['fn'],
-            avg_time_error=metrics['avg_time_error'],
-            avg_value_error=metrics['avg_value_error'],
-            gt_n_transition_points=len(gt_tps),
-            pred_n_transition_points=len(pred_tps),
-            score=score,
-        ))
-
-        # Save pre/post denoised txt data
-        folder_output_dir = os.path.join(output_dir, folder)
-        os.makedirs(folder_output_dir, exist_ok=True)
-
-        sample_name = f"sample_{file_num}"
-        np.savetxt(os.path.join(folder_output_dir, f"{sample_name}_noisy.txt"), noisy_signal, fmt='%.6f')
-        np.savetxt(os.path.join(folder_output_dir, f"{sample_name}_clean.txt"), gt, fmt='%.6f')
-        np.savetxt(os.path.join(folder_output_dir, f"{sample_name}_denoised.txt"), denoised, fmt='%.6f')
-
-        if (idx + 1) % 100 == 0:
-            print(f"  Processed and saved {idx + 1}/{len(dataset)} samples.")
-
-    return records
+    return model, train_mse, train_score_total, train_summary, test_mse, test_score_total, test_summary
 
 
-# ==============================================================================
-# Export and Print Summaries
-# ==============================================================================
-def save_and_print(records, output_dir):
-    os.makedirs(output_dir, exist_ok=True)
-    df = pd.DataFrame(records).sort_values(['folder', 'file_num']).reset_index(drop=True)
-
-    # Export a single CSV tracking sources via folder + file_num columns
-    out_csv = os.path.join(output_dir, "all_file_metrics.csv")
-    df.to_csv(out_csv, index=False, float_format='%.6f')
-    print(f"\nFile-level metrics saved -> {out_csv} ({len(df)} rows)")
-
-    # Print summary by folder
-    print("\n--- Folder Summary ------------------------------------------------")
-    for folder, grp in df.groupby('folder'):
-        valid_te = grp.loc[grp['avg_time_error'] != float('inf'), 'avg_time_error']
-        avg_f1 = grp['f1'].mean()
-        avg_mse = grp['mse'].mean()
-        te_str = f"{valid_te.mean():.4f}" if len(valid_te) else "inf"
-
-        print(f"  {folder:25s} | n={len(grp):4d}  "
-              f"Precision={grp['precision'].mean():.4f}  "
-              f"Recall={grp['recall'].mean():.4f}  "
-              f"F1={avg_f1:.4f}  "
-              f"MSE={avg_mse:.4f}  "
-              f"AvgTimeErr={te_str}  "
-              f"Score={np.log(max(avg_f1 / avg_mse, 1e-8)):.4f}")
-
-    # Global summary
-    valid_te_all = df.loc[df['avg_time_error'] != float('inf'), 'avg_time_error']
-    print("\n--- Global Summary ------------------------------------------------")
-    print(f"  Total Files   : {len(df)}")
-    print(f"  Avg MSE       : {df['mse'].mean():.6f}")
-    print(f"  Avg Precision : {df['precision'].mean():.4f}")
-    print(f"  Avg Recall    : {df['recall'].mean():.4f}")
-    print(f"  Avg F1        : {df['f1'].mean():.4f}")
-    te_str = f"{valid_te_all.mean():.4f}" if len(valid_te_all) else "inf"
-    print(f"  Avg TimeError : {te_str}")
-    print(f"  Avg Score     : {df['score'].mean():.4f}")
-
-
-# ==============================================================================
-# Main Execution
-# ==============================================================================
+# Main entry point: Train 192-channel TV-UNet
 if __name__ == "__main__":
-    print(f"Loading model: {MODEL_PATH}")
-    model, cfg = load_trained_model(MODEL_PATH, device)
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    print(f"Using device: {device}")
 
-    print(f"\nLoading test set: {TEST_DATA_ROOT}")
-    test_dataset = SingleMoleculeTraceDataset(TEST_DATA_ROOT, selected_ids=TEST_IDS)
+    best_config = {
+        'n_base_channels': 192,
+        'lr': 0.0001,
+        'batch_size': 16,
+        'epochs': 100,
+    }
 
-    if len(test_dataset) == 0:
-        print("Error: Test set is empty. Please check the paths and TEST_IDS parameters.")
-    else:
-        print("\nStarting inference and evaluation...")
-        records = evaluate(model, test_dataset, device, OUTPUT_DIR)
-
-        save_and_print(records, OUTPUT_DIR)
-        print("\nDone!")
-
-```
+    run_final_training_and_testing(best_config)
+    print("\nAll tasks finished!")
